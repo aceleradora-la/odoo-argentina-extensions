@@ -36,6 +36,23 @@ def _iva_tur_num(value):
     except ValueError:
         return None
 
+
+def _iva_tur_text(value, width):
+    """Texto de ancho fijo: sin saltos de línea ni tabs, truncado y relleno a derecha."""
+    text = ' '.join(str(value or '').split())
+    return text[:width].ljust(width)
+
+
+def _iva_tur_cond_iva(cod_tur):
+    """Código Condición IVA del F.8089 según el Código TUR (manual, sección 4.7):
+    0001/0002 sólo admiten 10 (21% con reintegro), 0005 sólo admite 11 (21% sin
+    reintegro) y 0020/0021 no llevan condición de IVA."""
+    if cod_tur in ('0001', '0002'):
+        return '10'
+    if cod_tur in ('0020', '0021'):
+        return '00'
+    return '11'
+
 class AfipIvaTurReport(models.Model):
     _name = 'afip.iva.tur.report'
     _description = 'AFIP IVA Turismo Report'
@@ -109,10 +126,12 @@ class AfipIvaTurReport(models.Model):
     )
     
     sequence = fields.Integer(
-        string='Número de Remesa',
-        readonly=True,
+        string='Secuencia',
         default=0,
-        help='Número de intentos para presentar el reporte.'        
+        copy=False,
+        help="Secuencia de la presentación ante ARCA para este período: 0 = original, "
+             "1 o más = rectificativa. No se incrementa al regenerar el archivo: "
+             "sólo debe subirse cuando se rectifica una presentación ya aceptada."
     )
 
     @api.depends('date_from', 'date_to')
@@ -281,7 +300,7 @@ class AfipIvaTurReport(models.Model):
             numero_comprobante = comprobante.numeroComprobante.zfill(8)
             fecha_emision = inv.invoice_date.strftime('%Y%m%d') if inv.invoice_date else '00000000'
             tipo_doc_turista = comprobante.codigoTipoDocumento.zfill(2)
-            nro_doc_turista = comprobante.numeroDocumento.ljust(20)
+            nro_doc_turista = _iva_tur_text(comprobante.numeroDocumento, 20)
             codigo_pais = comprobante.codigoPais.zfill(4)
             id_impositivo = comprobante.idImpositivo.zfill(2)
             codigo_relacion = comprobante.codigoRelacionEmisorReceptor.zfill(2)
@@ -331,20 +350,29 @@ class AfipIvaTurReport(models.Model):
             output.write(line2 + '\r\n')
 
             # --- REGISTRO TIPO 3: TOTALES DEL COMPROBANTE DE VENTA (Base IVA) ---
-            for iva in comprobante.subtotales_iva:
-                codigo_iva = "11" if iva.codigo == "5" else "10"
-                # Base imponible = Importe IVA / alícuota (21% en ambos códigos 10 y 11,
-                # la diferencia entre ellos es si aplica o no el reintegro)
-                base_imponible = str(int(round(iva.importe * 100 / 0.21))).zfill(15)
-                importe_iva = str(int(round(iva.importe * 100))).zfill(15)
-                
+            # Un registro por Condición de IVA (10 = con reintegro, 11 = sin reintegro),
+            # sumando los ítems: IMPORTE = suma del IVA de los ítems de esa condición y
+            # BASE IMPONIBLE = suma de (importe del ítem - IVA). Los ítems con Código TUR
+            # 0020/0021 no llevan IVA y no generan subtotal.
+            subtotales = {}
+            for item in comprobante.items:
+                cond = _iva_tur_cond_iva(item.codigoTurismo.zfill(4))
+                if cond == '00':
+                    continue
+                iva_cents = int(round(item.importeIVA * 100))
+                item_cents = int(round(item.importeItem * 100))
+                acum = subtotales.setdefault(cond, [0, 0])
+                acum[0] += item_cents - iva_cents
+                acum[1] += iva_cents
+            for cond in sorted(subtotales):
+                base_cents, iva_cents = subtotales[cond]
                 line3 = "".join(str(x) for x in (
-                    "03", codigo_iva, base_imponible, importe_iva,
+                    "03", cond, str(base_cents).zfill(15), str(iva_cents).zfill(15),
                 ))
                 output.write(line3 + '\r\n')
 
             # --- REGISTRO TIPO 4: DATOS DEL TURISTA EXTRANJERO ---
-            nombre_turista = str(inv.partner_id.name or '').strip().ljust(50)
+            nombre_turista = _iva_tur_text(inv.partner_id.name, 50)
             
             line4 = "".join(str(x) for x in (
                 "04", tipo_doc_turista, nro_doc_turista, codigo_pais,
@@ -401,7 +429,7 @@ class AfipIvaTurReport(models.Model):
             for item_idx, item in enumerate(comprobante.items):
                 tipo_item = item.tipo.zfill(2)
                 cod_tur_item = item.codigoTurismo.zfill(4)
-                codigo_item = item.codigo.ljust(50)
+                codigo_item = _iva_tur_text(item.codigo, 50)
                 stay = stay_list[item_idx] if item_idx < len(stay_list) else {}
                 item_ref = _("%(inv)s / ítem %(n)s (%(desc)s)",
                              inv=inv.name, n=item_idx + 1, desc=item.descripcion[:40])
@@ -418,7 +446,15 @@ class AfipIvaTurReport(models.Model):
                 tipo_unidad_val = str(stay.get('tipo_unidad') or '').strip()
                 personas_val = _iva_tur_num(stay.get('cantidad_personas'))
                 noches_val = _iva_tur_num(stay.get('cantidad_noches'))
-                precio_val = _iva_tur_num(stay.get('precio_unitario'))
+                # PRECIO UNITARIO: ARCA recalcula unidad x noches x precio y lo compara
+                # con el neto del ítem, así que se deriva del propio comprobante en vez
+                # de confiar en un dato externo. El valor del JSON sólo se usa si no se
+                # puede calcular.
+                neto_item = item.importeItem - item.importeIVA
+                if unidad_val and noches_val and neto_item > 0:
+                    precio_val = neto_item / (unidad_val * noches_val)
+                else:
+                    precio_val = _iva_tur_num(stay.get('precio_unitario'))
                 cuit_hotel_val = str(stay.get('cuit_hotel') or '').replace('-', '').strip()
 
                 if detail_forbidden:
@@ -434,8 +470,6 @@ class AfipIvaTurReport(models.Model):
                         missing.append('tipo_unidad')
                     if not noches_val:
                         missing.append('cantidad_noches')
-                    if not precio_val:
-                        missing.append('precio_unitario')
                     # Cantidad de personas: obligatoria salvo tipo unidad 0014 (plaza)
                     if not personas_val and tipo_unidad_val.zfill(4) != '0014':
                         missing.append('cantidad_personas')
@@ -445,23 +479,28 @@ class AfipIvaTurReport(models.Model):
                             "Cárguelos en el campo 'Datos IVA Tur (JSON)' de la línea de factura.",
                             ref=item_ref, campos=', '.join(missing)))
                 elif cod_tur_item == '0005':
-                    trio = (unidad_val, noches_val, precio_val)
-                    if any(trio) and not all(trio):
+                    if bool(unidad_val) != bool(noches_val):
                         stay_errors.append(_(
-                            "%(ref)s: para Código TUR 0005 (Excedente), 'unidad', "
-                            "'cantidad_noches' y 'precio_unitario' deben informarse "
-                            "los tres juntos o ninguno.", ref=item_ref))
+                            "%(ref)s: para Código TUR 0005 (Excedente), 'unidad' y "
+                            "'cantidad_noches' deben informarse juntos o ninguno.",
+                            ref=item_ref))
+                    if not (unidad_val and noches_val):
+                        unidad_val = noches_val = precio_val = None
+
+                # Tipo unidad 0014 (plaza): ARCA no admite cantidad de personas
+                if tipo_unidad_val and tipo_unidad_val.zfill(4) == '0014':
+                    personas_val = None
 
                 cuit_hotel = cuit_hotel_val.ljust(11)[:11] if cuit_hotel_val else "".ljust(11)
                 fecha_ingreso_item = fecha_dt.strftime('%d%m%Y') if fecha_dt else "".ljust(8)
                 unidad_item = str(int(unidad_val)).zfill(4) if unidad_val else "".ljust(4)
                 tipo_unidad_item = tipo_unidad_val.zfill(4) if tipo_unidad_val else "".ljust(4)
                 cantidad_personas = str(int(personas_val)).zfill(2) if personas_val else "".ljust(2)
-                descripcion_item = item.descripcion.ljust(200)
+                descripcion_item = _iva_tur_text(item.descripcion, 200)
                 # Cantidad de noches: 3 enteros + 2 decimales. Precio: 12 enteros + 6 decimales.
                 cantidad_noches = str(int(round(noches_val * 100))).zfill(5) if noches_val else "".ljust(5)
                 precio_unitario = str(int(round(precio_val * 10**6))).zfill(18) if precio_val else "".ljust(18)
-                codigo_iva_item = "11" if item.codigoAlicuotaIVA == "5" else "10"
+                codigo_iva_item = _iva_tur_cond_iva(cod_tur_item)
                 importe_iva_item = str(int(round(item.importeIVA * 100))).zfill(15)
                 importe_total_item = str(int(round(item.importeItem * 100))).zfill(15)
                 
@@ -546,7 +585,6 @@ class AfipIvaTurReport(models.Model):
         self.write({
             'exported_file': encoded_content,
             'exported_filename': filename,
-            'sequence': self.sequence + 1, # Incrementa la secuencia de remesa
         })
         self.state = 'generated'
         

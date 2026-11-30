@@ -32,6 +32,7 @@
                             <field name="date_from"/>
                             <field name="date_to"/>
                             <field name="date_payment"/>
+                            <field name="sequence" readonly="state == 'presented'"/>
                         </group>
                         <group>
                             <field name="presentation_date" invisible="state != 'presented'"/>
