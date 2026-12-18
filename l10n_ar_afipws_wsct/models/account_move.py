@@ -7,12 +7,12 @@ class AccountMove(models.Model):
     @api.onchange('partner_id')
     def _onchange_partner_journal(self):
         """l10n_ar asume que un cliente del exterior sólo se factura por un diario de
-        exportación (factura E): si no hay uno, bloquea la elección del cliente, y si lo
-        hay, cambia el diario. Para turismo, el cliente del exterior se factura con
-        Factura T, así que:
+        exportación (factura E): si no hay uno, en 17.0 bloquea la elección del cliente,
+        y si lo hay, cambia el diario. Para turismo, el cliente del exterior se factura
+        con Factura T, así que:
         - si el diario actual es de turismo, se deja como está;
-        - si la empresa no tiene diario de exportación pero sí uno de turismo, se
-          selecciona ese en lugar de mostrar el error.
+        - si la empresa no tiene diario de exportación, no se bloquea (igual que en
+          18.0/19.0) y, si tiene un diario de turismo, se selecciona ese.
         El resto de los casos sigue con el comportamiento estándar."""
         expo_journals = ['FEERCEL', 'FEEWS', 'FEERCELP']
         Journal = self.env['account.journal']
@@ -31,10 +31,10 @@ class AccountMove(models.Model):
             ]
             if Journal.search_count(domain + [('l10n_ar_afip_pos_system', 'in', expo_journals)], limit=1):
                 continue
+            handled |= rec
             tourism_journal = Journal.search(domain + [('l10n_ar_afip_pos_system', '=', 'WSCT')], limit=1)
             if tourism_journal:
                 rec.journal_id = tourism_journal
-                handled |= rec
         return super(AccountMove, self - handled)._onchange_partner_journal()
 
     def _set_next_sequence(self):
